@@ -38,224 +38,200 @@
 
 using System;
 using System.IO;
+using System.IO.Compression;
 
-using ICSharpCode.SharpZipLib.Checksums;
-using ICSharpCode.SharpZipLib.Zip.Compression;
-using ICSharpCode.SharpZipLib.Zip.Compression.Streams;
-
-namespace ICSharpCode.SharpZipLib.GZip 
+namespace ICSharpCode.SharpZipLib.GZip
 {
-	
 	/// <summary>
-	/// This filter stream is used to compress a stream into a "GZIP" stream.
-	/// The "GZIP" format is described in RFC 1952.
-	///
-	/// author of the original java version : John Leuner
+	/// Writes a GZIP stream (RFC 1952) using <see cref="GZipStream"/>.
+	/// The header is written on the first <see cref="Write"/>, not in the constructor,
+	/// so the stream can sit in front of an HTTP response until there is a body.
 	/// </summary>
-	/// <example> This sample shows how to gzip a file
-	/// <code>
-	/// using System;
-	/// using System.IO;
-	/// 
-	/// using ICSharpCode.SharpZipLib.GZip;
-	/// using ICSharpCode.SharpZipLib.Core;
-	/// 
-	/// class MainClass
-	/// {
-	/// 	public static void Main(string[] args)
-	/// 	{
-	/// 			using (Stream s = new GZipOutputStream(File.Create(args[0] + ".gz")))
-	/// 			using (FileStream fs = File.OpenRead(args[0])) {
-	/// 				byte[] writeData = new byte[4096];
-	/// 				Streamutils.Copy(s, fs, writeData);
-	/// 			}
-	/// 		}
-	/// 	}
-	/// }	
-	/// </code>
-	/// </example>
-	public class GZipOutputStream : DeflaterOutputStream
+	public class GZipOutputStream : Stream
 	{
-        enum OutputState
-        {
-            Header,
-            Footer, 
-            Finished,
-            Closed,
-        };
+		// Valid empty member: 10-byte header, empty raw deflate block, CRC32 0, ISIZE 0.
+		// GZipStream itself writes nothing when Close is called before any Write.
+		static readonly byte[] EmptyMember = new byte[] {
+			0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff,
+			0x03, 0x00,
+			0x00, 0x00, 0x00, 0x00,
+			0x00, 0x00, 0x00, 0x00
+		};
 
-		#region Instance Fields
-		/// <summary>
-		/// CRC-32 value for uncompressed data
-		/// </summary>
-		protected Crc32 crc = new Crc32();
-        OutputState state_ = OutputState.Header;
-		#endregion
+		Stream baseOutputStream;
+		GZipStream gzip;
+		bool isStreamOwner = true;
+		bool finished;
+		bool closed;
+		int level = 6;
 
-		#region Constructors
 		/// <summary>
 		/// Creates a GzipOutputStream with the default buffer size
 		/// </summary>
-		/// <param name="baseOutputStream">
-		/// The stream to read data (to be compressed) from
-		/// </param>
+		/// <param name="baseOutputStream">The stream to write compressed data to</param>
 		public GZipOutputStream(Stream baseOutputStream)
 			: this(baseOutputStream, 4096)
 		{
 		}
-		
+
 		/// <summary>
 		/// Creates a GZipOutputStream with the specified buffer size
 		/// </summary>
-		/// <param name="baseOutputStream">
-		/// The stream to read data (to be compressed) from
-		/// </param>
-		/// <param name="size">
-		/// Size of the buffer to use
-		/// </param>
-		public GZipOutputStream(Stream baseOutputStream, int size) : base(baseOutputStream, new Deflater(Deflater.DEFAULT_COMPRESSION, true), size)
+		/// <param name="baseOutputStream">The stream to write compressed data to</param>
+		/// <param name="size">Size of the buffer to use</param>
+		public GZipOutputStream(Stream baseOutputStream, int size)
 		{
+			if (baseOutputStream == null) {
+				throw new ArgumentNullException("baseOutputStream");
+			}
+			if (!baseOutputStream.CanWrite) {
+				throw new ArgumentException("Must support writing", "baseOutputStream");
+			}
+			if (size < 512) {
+				throw new ArgumentOutOfRangeException("size");
+			}
+
+			this.baseOutputStream = baseOutputStream;
 		}
-		#endregion
-	
-		#region Public API
+
 		/// <summary>
-		/// Sets the active compression level (1-9).  The new level will be activated
-		/// immediately.
+		/// Get/set flag indicating ownership of the underlying stream.
+		/// When the flag is true <see cref="Close"/> will close the underlying stream also.
+		/// </summary>
+		public bool IsStreamOwner
+		{
+			get { return isStreamOwner; }
+			set { isStreamOwner = value; }
+		}
+
+		/// <summary>
+		/// Sets the active compression level (1-9). The level is recorded.
+		/// GZipStream on this runtime compresses at its default level.
 		/// </summary>
 		/// <param name="level">The compression level to set.</param>
-		/// <exception cref="ArgumentOutOfRangeException">
-		/// Level specified is not supported.
-		/// </exception>
-		/// <see cref="Deflater"/>
 		public void SetLevel(int level)
 		{
-			if (level < Deflater.BEST_SPEED) {
+			if (level < 1 || level > 9) {
 				throw new ArgumentOutOfRangeException("level");
 			}
-			deflater_.SetLevel(level);
+			this.level = level;
 		}
-		
+
 		/// <summary>
 		/// Get the current compression level.
 		/// </summary>
 		/// <returns>The current compression level.</returns>
 		public int GetLevel()
 		{
-			return deflater_.GetLevel();
+			return level;
 		}
-		#endregion
-		
-		#region Stream overrides
+
 		/// <summary>
-		/// Write given buffer to output updating crc
+		/// Finish compression and write any footer information required to stream
 		/// </summary>
-		/// <param name="buffer">Buffer to write</param>
-		/// <param name="offset">Offset of first byte in buf to write</param>
-		/// <param name="count">Number of bytes to write</param>
+		public void Finish()
+		{
+			if (finished) {
+				return;
+			}
+			finished = true;
+
+			if (gzip != null) {
+				gzip.Close();
+				gzip = null;
+			} else {
+				baseOutputStream.Write(EmptyMember, 0, EmptyMember.Length);
+			}
+		}
+
+		/// <summary>Gets a value indicating whether the stream supports reading. Always false.</summary>
+		public override bool CanRead { get { return false; } }
+
+		/// <summary>Gets a value indicating whether the stream supports seeking. Always false.</summary>
+		public override bool CanSeek { get { return false; } }
+
+		/// <summary>Gets a value indicating whether the stream supports writing.</summary>
+		public override bool CanWrite { get { return baseOutputStream != null && baseOutputStream.CanWrite; } }
+
+		/// <summary>Gets the length of the underlying stream.</summary>
+		public override long Length
+		{
+			get { return baseOutputStream.Length; }
+		}
+
+		/// <summary>Gets the position in the underlying stream. Setting the position is not supported.</summary>
+		public override long Position
+		{
+			get { return baseOutputStream.Position; }
+			set { throw new NotSupportedException("Position property not supported"); }
+		}
+
+		/// <summary>Seeking is not supported.</summary>
+		public override long Seek(long offset, SeekOrigin origin)
+		{
+			throw new NotSupportedException("GZipOutputStream Seek not supported");
+		}
+
+		/// <summary>SetLength is not supported.</summary>
+		public override void SetLength(long value)
+		{
+			throw new NotSupportedException("GZipOutputStream SetLength not supported");
+		}
+
+		/// <summary>Reading is not supported.</summary>
+		public override int Read(byte[] buffer, int offset, int count)
+		{
+			throw new NotSupportedException("GZipOutputStream Read not supported");
+		}
+
+		/// <summary>Flushes the compressor and the underlying stream.</summary>
+		public override void Flush()
+		{
+			if (gzip != null) {
+				gzip.Flush();
+			}
+			baseOutputStream.Flush();
+		}
+
+		/// <summary>Writes uncompressed bytes to the gzip stream.</summary>
 		public override void Write(byte[] buffer, int offset, int count)
 		{
-			if ( state_ == OutputState.Header ) {
-				WriteHeader();
+			if (finished || closed) {
+				throw new InvalidOperationException("Write not permitted in current state");
+			}
+			if (buffer == null) {
+				throw new ArgumentNullException("buffer");
+			}
+			if (offset < 0 || count < 0 || offset + count > buffer.Length) {
+				throw new ArgumentOutOfRangeException("count");
+			}
+			if (count == 0) {
+				return;
 			}
 
-            if( state_!=OutputState.Footer )
-            {
-                throw new InvalidOperationException("Write not permitted in current state");
-            }
-
-			crc.Update(buffer, offset, count);
-			base.Write(buffer, offset, count);
+			if (gzip == null) {
+				gzip = new GZipStream(baseOutputStream, CompressionMode.Compress, true);
+			}
+			gzip.Write(buffer, offset, count);
 		}
-		
+
 		/// <summary>
-		/// Writes remaining compressed output data to the output stream
-		/// and closes it.
+		/// Finishes the gzip member and, when <see cref="IsStreamOwner"/> is true, closes the underlying stream.
 		/// </summary>
 		public override void Close()
 		{
+			if (closed) {
+				return;
+			}
+			closed = true;
 			try {
 				Finish();
 			}
 			finally {
-                if ( state_ != OutputState.Closed ) {
-                    state_ = OutputState.Closed;
-				    if( IsStreamOwner ) {
-					    baseOutputStream_.Close();
-				    }
-                }
+				if (isStreamOwner && baseOutputStream != null) {
+					baseOutputStream.Close();
+				}
 			}
 		}
-		#endregion
-		
-		#region DeflaterOutputStream overrides
-		/// <summary>
-		/// Finish compression and write any footer information required to stream
-		/// </summary>
-		public override void Finish()
-		{
-			// If no data has been written a header should be added.
-			if ( state_ == OutputState.Header ) {
-				WriteHeader();
-			}
-
-            if( state_ == OutputState.Footer)
-            {
-                state_=OutputState.Finished;
-                base.Finish();
-
-                uint totalin=(uint)(deflater_.TotalIn&0xffffffff);
-                uint crcval=(uint)(crc.Value&0xffffffff);
-
-                byte[] gzipFooter;
-
-                unchecked
-                {
-                    gzipFooter=new byte[] {
-					(byte) crcval, (byte) (crcval >> 8),
-					(byte) (crcval >> 16), (byte) (crcval >> 24),
-					
-					(byte) totalin, (byte) (totalin >> 8),
-					(byte) (totalin >> 16), (byte) (totalin >> 24)
-				};
-                }
-
-                baseOutputStream_.Write(gzipFooter, 0, gzipFooter.Length);
-            }
-		}
-		#endregion
-		
-		#region Support Routines
-		void WriteHeader()
-		{
-			if ( state_ == OutputState.Header ) 
-			{
-                state_=OutputState.Footer;
-
-				int mod_time = (int)((DateTime.Now.Ticks - new DateTime(1970, 1, 1).Ticks) / 10000000L);  // Ticks give back 100ns intervals
-				byte[] gzipHeader = {
-					// The two magic bytes
-					(byte) (GZipConstants.GZIP_MAGIC >> 8), (byte) (GZipConstants.GZIP_MAGIC & 0xff),
-
-					// The compression type
-					(byte) Deflater.DEFLATED,
-
-					// The flags (not set)
-					0,
-
-					// The modification time
-					(byte) mod_time, (byte) (mod_time >> 8),
-					(byte) (mod_time >> 16), (byte) (mod_time >> 24),
-
-					// The extra flags
-					0,
-
-					// The OS type (unknown)
-					(byte) 255
-				};
-				baseOutputStream_.Write(gzipHeader, 0, gzipHeader.Length);
-			}
-		}
-		#endregion
 	}
 }

@@ -42,6 +42,7 @@
 
 using System;
 using System.IO;
+using System.IO.Compression;
 
 #if !NETCF_1_0
 using System.Security.Cryptography;
@@ -396,6 +397,7 @@ namespace ICSharpCode.SharpZipLib.Zip.Compression.Streams
 		/// </param>
 		public InflaterInputStream(Stream baseInputStream, Inflater inflater, int bufferSize)
 		{
+			
 			if (baseInputStream == null) {
 				throw new ArgumentNullException("baseInputStream");
 			}

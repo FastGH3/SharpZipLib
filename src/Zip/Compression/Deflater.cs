@@ -38,110 +38,83 @@
 // exception statement from your version.
 
 using System;
+using System.IO;
+using System.IO.Compression;
+
+using ICSharpCode.SharpZipLib.Checksums;
 
 namespace ICSharpCode.SharpZipLib.Zip.Compression
 {
-	
 	/// <summary>
-	/// This is the Deflater class.  The deflater class compresses input
-	/// with the deflate algorithm described in RFC 1951.  It has several
-	/// compression levels and three different strategies described below.
-	///
-	/// This class is <i>not</i> thread safe.  This is inherent in the API, due
-	/// to the split of deflate and setInput.
-	/// 
-	/// author of the original java version : Jochen Hoenicke
+	/// Strategies for deflater. Stored for API compatibility. The BCL deflate
+	/// stream does not expose a strategy switch.
+	/// </summary>
+	public enum DeflateStrategy
+	{
+		/// <summary>
+		/// The default strategy
+		/// </summary>
+		Default = 0,
+
+		/// <summary>
+		/// This strategy will only allow longer string repetitions.  It is
+		/// useful for random data with a small character set.
+		/// </summary>
+		Filtered = 1,
+
+		/// <summary>
+		/// This strategy will not look for string repetitions at all.  It
+		/// only encodes with Huffman trees (which means, that more common
+		/// characters get a smaller encoding.
+		/// </summary>
+		HuffmanOnly = 2
+	}
+
+	/// <summary>
+	/// Compresses with the deflate algorithm (RFC 1951) via
+	/// <see cref="DeflateStream"/>. When <c>noZlibHeaderOrFooter</c> is false,
+	/// a zlib (RFC 1950) header and Adler32 footer wrap that raw stream.
 	/// </summary>
 	public class Deflater
 	{
-		#region Deflater Documentation
-		/*
-		* The Deflater can do the following state transitions:
-		*
-		* (1) -> INIT_STATE   ----> INIT_FINISHING_STATE ---.
-		*        /  | (2)      (5)                          |
-		*       /   v          (5)                          |
-		*   (3)| SETDICT_STATE ---> SETDICT_FINISHING_STATE |(3)
-		*       \   | (3)                 |        ,--------'
-		*        |  |                     | (3)   /
-		*        v  v          (5)        v      v
-		* (1) -> BUSY_STATE   ----> FINISHING_STATE
-		*                                | (6)
-		*                                v
-		*                           FINISHED_STATE
-		*    \_____________________________________/
-		*                    | (7)
-		*                    v
-		*               CLOSED_STATE
-		*
-		* (1) If we should produce a header we start in INIT_STATE, otherwise
-		*     we start in BUSY_STATE.
-		* (2) A dictionary may be set only when we are in INIT_STATE, then
-		*     we change the state as indicated.
-		* (3) Whether a dictionary is set or not, on the first call of deflate
-		*     we change to BUSY_STATE.
-		* (4) -- intentionally left blank -- :)
-		* (5) FINISHING_STATE is entered, when flush() is called to indicate that
-		*     there is no more INPUT.  There are also states indicating, that
-		*     the header wasn't written yet.
-		* (6) FINISHED_STATE is entered, when everything has been flushed to the
-		*     internal pending output buffer.
-		* (7) At any time (7)
-		*
-		*/
-		#endregion
 		#region Public Constants
 		/// <summary>
 		/// The best and slowest compression level.  This tries to find very
 		/// long and distant string repetitions.
 		/// </summary>
-		public const  int BEST_COMPRESSION = 9;
-		
+		public const int BEST_COMPRESSION = 9;
+
 		/// <summary>
 		/// The worst but fastest compression level.
 		/// </summary>
-		public const  int BEST_SPEED = 1;
-		
+		public const int BEST_SPEED = 1;
+
 		/// <summary>
 		/// The default compression level.
 		/// </summary>
-		public const  int DEFAULT_COMPRESSION = -1;
-		
+		public const int DEFAULT_COMPRESSION = -1;
+
 		/// <summary>
 		/// This level won't compress at all but output uncompressed blocks.
 		/// </summary>
-		public const  int NO_COMPRESSION = 0;
-				
+		public const int NO_COMPRESSION = 0;
+
 		/// <summary>
 		/// The compression method.  This is the only method supported so far.
 		/// There is no need to use this constant at all.
 		/// </summary>
-		public const  int DEFLATED = 8;
+		public const int DEFLATED = 8;
 		#endregion
-		#region Local Constants
-		private const  int IS_SETDICT              = 0x01;
-		private const  int IS_FLUSHING             = 0x04;
-		private const  int IS_FINISHING            = 0x08;
-		
-		private const  int INIT_STATE              = 0x00;
-		private const  int SETDICT_STATE           = 0x01;
-		//		private static  int INIT_FINISHING_STATE    = 0x08;
-		//		private static  int SETDICT_FINISHING_STATE = 0x09;
-		private const  int BUSY_STATE              = 0x10;
-		private const  int FLUSHING_STATE          = 0x14;
-		private const  int FINISHING_STATE         = 0x1c;
-		private const  int FINISHED_STATE          = 0x1e;
-		private const  int CLOSED_STATE            = 0x7f;
-		#endregion
+
 		#region Constructors
 		/// <summary>
 		/// Creates a new deflater with default compression level.
 		/// </summary>
-		public Deflater() : this(DEFAULT_COMPRESSION, false)
+		public Deflater()
+			: this(DEFAULT_COMPRESSION, false)
 		{
-			
 		}
-		
+
 		/// <summary>
 		/// Creates a new deflater with given compression level.
 		/// </summary>
@@ -150,11 +123,11 @@ namespace ICSharpCode.SharpZipLib.Zip.Compression
 		/// and BEST_COMPRESSION, or DEFAULT_COMPRESSION.
 		/// </param>
 		/// <exception cref="System.ArgumentOutOfRangeException">if lvl is out of range.</exception>
-		public Deflater(int level) : this(level, false)
+		public Deflater(int level)
+			: this(level, false)
 		{
-			
 		}
-		
+
 		/// <summary>
 		/// Creates a new deflater with given compression level.
 		/// </summary>
@@ -170,21 +143,13 @@ namespace ICSharpCode.SharpZipLib.Zip.Compression
 		/// <exception cref="System.ArgumentOutOfRangeException">if lvl is out of range.</exception>
 		public Deflater(int level, bool noZlibHeaderOrFooter)
 		{
-			if (level == DEFAULT_COMPRESSION) {
-				level = 6;
-			} else if (level < NO_COMPRESSION || level > BEST_COMPRESSION) {
-				throw new ArgumentOutOfRangeException("level");
-			}
-			
-			pending = new DeflaterPending();
-			engine = new DeflaterEngine(pending);
 			this.noZlibHeaderOrFooter = noZlibHeaderOrFooter;
-			SetStrategy(DeflateStrategy.Default);
 			SetLevel(level);
-			Reset();
+			pending = new PendingOutput();
+			adler = new Adler32();
 		}
 		#endregion
-		
+
 		/// <summary>
 		/// Resets the deflater.  The deflater acts afterwards as if it was
 		/// just created with the same compression level and strategy as it
@@ -192,83 +157,103 @@ namespace ICSharpCode.SharpZipLib.Zip.Compression
 		/// </summary>
 		public void Reset()
 		{
-			state = (noZlibHeaderOrFooter ? BUSY_STATE : INIT_STATE);
+			CloseCompressor();
+			pending.Clear();
+			adler.Reset();
+			totalIn = 0;
 			totalOut = 0;
-			pending.Reset();
-			engine.Reset();
+			finished = false;
+			headerWritten = false;
 		}
-		
+
 		/// <summary>
 		/// Gets the current adler checksum of the data that was processed so far.
 		/// </summary>
-		public int Adler {
-			get {
-				return engine.Adler;
-			}
+		public int Adler
+		{
+			get { return (int)adler.Value; }
 		}
-		
+
 		/// <summary>
 		/// Gets the number of input bytes processed so far.
 		/// </summary>
-		public long TotalIn {
-			get {
-				return engine.TotalIn;
-			}
+		public long TotalIn
+		{
+			get { return totalIn; }
 		}
-		
+
 		/// <summary>
 		/// Gets the number of output bytes so far.
 		/// </summary>
-		public long TotalOut {
-			get {
-				return totalOut;
+		public long TotalOut
+		{
+			get { return totalOut; }
+		}
+
+		/// <summary>
+		/// Flushes the current input block. Further calls to Deflate()
+		/// return compressed bytes already produced. The BCL stream emits a
+		/// full flush only when <see cref="Finish"/> is called.
+		/// </summary>
+		public void Flush()
+		{
+			if (deflate != null) {
+				deflate.Flush();
 			}
 		}
-		
-		/// <summary>
-		/// Flushes the current input block.  Further calls to deflate() will
-		/// produce enough output to inflate everything in the current input
-		/// block.  This is not part of Sun's JDK so I have made it package
-		/// private.  It is used by DeflaterOutputStream to implement
-		/// flush().
-		/// </summary>
-		public void Flush() 
-		{
-			state |= IS_FLUSHING;
-		}
-		
+
 		/// <summary>
 		/// Finishes the deflater with the current input block.  It is an error
 		/// to give more input after this method was called.  This method must
 		/// be called to force all bytes to be flushed.
 		/// </summary>
-		public void Finish() 
+		public void Finish()
 		{
-			state |= (IS_FLUSHING | IS_FINISHING);
+			if (finished) {
+				return;
+			}
+
+			EnsureCompressor();
+			CloseCompressor();
+
+			// DeflateStream writes no bytes at all when nothing was compressed.
+			// A raw deflate stream still needs an empty final block.
+			if (totalIn == 0) {
+				pending.WriteByte(0x03);
+				pending.WriteByte(0x00);
+			}
+
+			if (!noZlibHeaderOrFooter) {
+				int sum = (int)adler.Value;
+				pending.WriteByte((byte)(sum >> 24));
+				pending.WriteByte((byte)(sum >> 16));
+				pending.WriteByte((byte)(sum >> 8));
+				pending.WriteByte((byte)sum);
+			}
+
+			finished = true;
 		}
-		
+
 		/// <summary>
 		/// Returns true if the stream was finished and no more output bytes
 		/// are available.
 		/// </summary>
-		public bool IsFinished {
-			get {
-				return (state == FINISHED_STATE) && pending.IsFlushed;
-			}
+		public bool IsFinished
+		{
+			get { return finished && pending.Available == 0; }
 		}
-		
+
 		/// <summary>
 		/// Returns true, if the input buffer is empty.
-		/// You should then call setInput(). 
+		/// You should then call setInput().
 		/// NOTE: This method can also return true when the stream
 		/// was finished.
 		/// </summary>
-		public bool IsNeedingInput {
-			get {
-				return engine.NeedsInput();
-			}
+		public bool IsNeedingInput
+		{
+			get { return pending.Available == 0; }
 		}
-		
+
 		/// <summary>
 		/// Sets the data which should be compressed next.  This should be only
 		/// called when needsInput indicates that more input is needed.
@@ -288,7 +273,7 @@ namespace ICSharpCode.SharpZipLib.Zip.Compression
 		{
 			SetInput(input, 0, input.Length);
 		}
-		
+
 		/// <summary>
 		/// Sets the data which should be compressed next.  This should be
 		/// only called when needsInput indicates that more input is needed.
@@ -309,12 +294,25 @@ namespace ICSharpCode.SharpZipLib.Zip.Compression
 		/// </exception>
 		public void SetInput(byte[] input, int offset, int count)
 		{
-			if ((state & IS_FINISHING) != 0) {
+			if (input == null) {
+				throw new ArgumentNullException("input");
+			}
+			if (offset < 0 || count < 0 || offset + count > input.Length) {
+				throw new ArgumentOutOfRangeException("count");
+			}
+			if (finished) {
 				throw new InvalidOperationException("Finish() already called");
 			}
-			engine.SetInput(input, offset, count);
+			if (count == 0) {
+				return;
+			}
+
+			EnsureCompressor();
+			adler.Update(input, offset, count);
+			totalIn += count;
+			deflate.Write(input, offset, count);
 		}
-		
+
 		/// <summary>
 		/// Sets the compression level.  There is no guarantee of the exact
 		/// position of the change, but if you call this when needsInput is
@@ -331,35 +329,35 @@ namespace ICSharpCode.SharpZipLib.Zip.Compression
 			} else if (level < NO_COMPRESSION || level > BEST_COMPRESSION) {
 				throw new ArgumentOutOfRangeException("level");
 			}
-			
-			if (this.level != level) {
-				this.level = level;
-				engine.SetLevel(level);
-			}
+
+			this.level = level;
 		}
-		
+
 		/// <summary>
 		/// Get current compression level
 		/// </summary>
-		/// <returns>Returns the current compression level</returns>
-		public int GetLevel() {
+		/// <returns>Returns the current compression level.</returns>
+		public int GetLevel()
+		{
 			return level;
 		}
-		
+
 		/// <summary>
-		/// Sets the compression strategy. Strategy is one of
-		/// DEFAULT_STRATEGY, HUFFMAN_ONLY and FILTERED.  For the exact
-		/// position where the strategy is changed, the same as for
-		/// SetLevel() applies.
+		/// Sets the compression strategy. DeflateStream has no strategy switch,
+		/// so the value is checked and then ignored.
 		/// </summary>
 		/// <param name="strategy">
 		/// The new compression strategy.
 		/// </param>
 		public void SetStrategy(DeflateStrategy strategy)
 		{
-			engine.Strategy = strategy;
+			if (strategy != DeflateStrategy.Default
+				&& strategy != DeflateStrategy.Filtered
+				&& strategy != DeflateStrategy.HuffmanOnly) {
+				throw new ArgumentOutOfRangeException("strategy");
+			}
 		}
-		
+
 		/// <summary>
 		/// Deflates the current input block with to the given array.
 		/// </summary>
@@ -374,7 +372,7 @@ namespace ICSharpCode.SharpZipLib.Zip.Compression
 		{
 			return Deflate(output, 0, output.Length);
 		}
-		
+
 		/// <summary>
 		/// Deflates the current input block to the given array.
 		/// </summary>
@@ -391,92 +389,20 @@ namespace ICSharpCode.SharpZipLib.Zip.Compression
 		/// The number of compressed bytes added to the output, or 0 if either
 		/// needsInput() or finished() returns true or length is zero.
 		/// </returns>
-		/// <exception cref="System.InvalidOperationException">
-		/// If Finish() was previously called.
-		/// </exception>
-		/// <exception cref="System.ArgumentOutOfRangeException">
-		/// If offset or length don't match the array length.
-		/// </exception>
 		public int Deflate(byte[] output, int offset, int length)
 		{
-			int origLength = length;
-			
-			if (state == CLOSED_STATE) {
-				throw new InvalidOperationException("Deflater closed");
+			if (output == null) {
+				throw new ArgumentNullException("output");
 			}
-			
-			if (state < BUSY_STATE) {
-				// output header
-				int header = (DEFLATED +
-					((DeflaterConstants.MAX_WBITS - 8) << 4)) << 8;
-				int level_flags = (level - 1) >> 1;
-				if (level_flags < 0 || level_flags > 3) {
-					level_flags = 3;
-				}
-				header |= level_flags << 6;
-				if ((state & IS_SETDICT) != 0) {
-					// Dictionary was set
-					header |= DeflaterConstants.PRESET_DICT;
-				}
-				header += 31 - (header % 31);
-				
-				pending.WriteShortMSB(header);
-				if ((state & IS_SETDICT) != 0) {
-					int chksum = engine.Adler;
-					engine.ResetAdler();
-					pending.WriteShortMSB(chksum >> 16);
-					pending.WriteShortMSB(chksum & 0xffff);
-				}
-				
-				state = BUSY_STATE | (state & (IS_FLUSHING | IS_FINISHING));
+			if (offset < 0 || length < 0 || offset + length > output.Length) {
+				throw new ArgumentOutOfRangeException("length");
 			}
-			
-			for (;;) {
-				int count = pending.Flush(output, offset, length);
-				offset   += count;
-				totalOut += count;
-				length   -= count;
-				
-				if (length == 0 || state == FINISHED_STATE) {
-					break;
-				}
-				
-				if (!engine.Deflate((state & IS_FLUSHING) != 0, (state & IS_FINISHING) != 0)) {
-					if (state == BUSY_STATE) {
-						// We need more input now
-						return origLength - length;
-					} else if (state == FLUSHING_STATE) {
-						if (level != NO_COMPRESSION) {
-							/* We have to supply some lookahead.  8 bit lookahead
-							 * is needed by the zlib inflater, and we must fill
-							 * the next byte, so that all bits are flushed.
-							 */
-							int neededbits = 8 + ((-pending.BitCount) & 7);
-							while (neededbits > 0) {
-								/* write a static tree block consisting solely of
-								 * an EOF:
-								 */
-								pending.WriteBits(2, 10);
-								neededbits -= 10;
-							}
-						}
-						state = BUSY_STATE;
-					} else if (state == FINISHING_STATE) {
-						pending.AlignToByte();
 
-						// Compressed data is complete.  Write footer information if required.
-						if (!noZlibHeaderOrFooter) {
-							int adler = engine.Adler;
-							pending.WriteShortMSB(adler >> 16);
-							pending.WriteShortMSB(adler & 0xffff);
-						}
-						state = FINISHED_STATE;
-					}
-				}
-			}
-			return origLength - length;
+			int count = pending.Pull(output, offset, length);
+			totalOut += count;
+			return count;
 		}
-		
+
 		/// <summary>
 		/// Sets the dictionary which should be used in the deflate process.
 		/// This call is equivalent to <code>setDictionary(dict, 0, dict.Length)</code>.
@@ -484,74 +410,158 @@ namespace ICSharpCode.SharpZipLib.Zip.Compression
 		/// <param name="dictionary">
 		/// the dictionary.
 		/// </param>
-		/// <exception cref="System.InvalidOperationException">
-		/// if SetInput () or Deflate () were already called or another dictionary was already set.
-		/// </exception>
 		public void SetDictionary(byte[] dictionary)
 		{
 			SetDictionary(dictionary, 0, dictionary.Length);
 		}
-		
+
 		/// <summary>
 		/// Sets the dictionary which should be used in the deflate process.
-		/// The dictionary is a byte array containing strings that are
-		/// likely to occur in the data which should be compressed.  The
-		/// dictionary is not stored in the compressed output, only a
-		/// checksum.  To decompress the output you need to supply the same
-		/// dictionary again.
+		/// Preset dictionaries are not available from DeflateStream.
 		/// </summary>
-		/// <param name="dictionary">
-		/// The dictionary data
-		/// </param>
-		/// <param name="index">
-		/// The index where dictionary information commences.
-		/// </param>
-		/// <param name="count">
-		/// The number of bytes in the dictionary.
-		/// </param>
-		/// <exception cref="System.InvalidOperationException">
-		/// If SetInput () or Deflate() were already called or another dictionary was already set.
-		/// </exception>
 		public void SetDictionary(byte[] dictionary, int index, int count)
 		{
-			if (state != INIT_STATE) {
-				throw new InvalidOperationException();
+			throw new NotSupportedException("Preset dictionaries are not supported by DeflateStream.");
+		}
+
+		void EnsureCompressor()
+		{
+			if (deflate != null) {
+				return;
 			}
-			
-			state = SETDICT_STATE;
-			engine.SetDictionary(dictionary, index, count);
+
+			if (!noZlibHeaderOrFooter && !headerWritten) {
+				WriteZlibHeader();
+				headerWritten = true;
+			}
+
+			deflate = new DeflateStream(pending, CompressionMode.Compress, true);
+		}
+
+		void WriteZlibHeader()
+		{
+			// CMF/FLG from RFC 1950. Checksum makes the 16-bit header divisible by 31.
+			int header = (DEFLATED + ((15 - 8) << 4)) << 8;
+			int levelFlags = (level - 1) >> 1;
+			if (levelFlags < 0 || levelFlags > 3) {
+				levelFlags = 3;
+			}
+			header |= levelFlags << 6;
+			header += 31 - (header % 31);
+			pending.WriteByte((byte)(header >> 8));
+			pending.WriteByte((byte)header);
+		}
+
+		void CloseCompressor()
+		{
+			if (deflate == null) {
+				return;
+			}
+
+			DeflateStream stream = deflate;
+			deflate = null;
+			stream.Close();
 		}
 
 		#region Instance Fields
-		/// <summary>
-		/// Compression level.
-		/// </summary>
 		int level;
-		
-		/// <summary>
-		/// If true no Zlib/RFC1950 headers or footers are generated
-		/// </summary>
 		bool noZlibHeaderOrFooter;
-		
-		/// <summary>
-		/// The current state.
-		/// </summary>
-		int state;
-		
-		/// <summary>
-		/// The total bytes of output written.
-		/// </summary>
+		bool finished;
+		bool headerWritten;
+		long totalIn;
 		long totalOut;
-		
-		/// <summary>
-		/// The pending output.
-		/// </summary>
-		DeflaterPending pending;
-		
-		/// <summary>
-		/// The deflater engine.
-		/// </summary>
-		DeflaterEngine engine;
+		PendingOutput pending;
+		DeflateStream deflate;
+		Adler32 adler;
 		#endregion
+
+		/// <summary>
+		/// Byte queue that DeflateStream writes compressed bytes into.
+		/// </summary>
+		sealed class PendingOutput : Stream
+		{
+			byte[] data = new byte[4096];
+			int readPos;
+			int writePos;
+
+			public int Available
+			{
+				get { return writePos - readPos; }
+			}
+
+			public void Clear()
+			{
+				readPos = 0;
+				writePos = 0;
+			}
+
+			public int Pull(byte[] output, int offset, int length)
+			{
+				int count = Available;
+				if (count > length) {
+					count = length;
+				}
+				if (count > 0) {
+					Buffer.BlockCopy(data, readPos, output, offset, count);
+					readPos += count;
+					if (readPos == writePos) {
+						readPos = 0;
+						writePos = 0;
+					}
+				}
+				return count;
+			}
+
+			public override void Write(byte[] buffer, int offset, int count)
+			{
+				if (count <= 0) {
+					return;
+				}
+				Ensure(count);
+				Buffer.BlockCopy(buffer, offset, data, writePos, count);
+				writePos += count;
+			}
+
+			public override void WriteByte(byte value)
+			{
+				Ensure(1);
+				data[writePos++] = value;
+			}
+
+			void Ensure(int count)
+			{
+				if (readPos > 0 && writePos + count > data.Length) {
+					int pending = Available;
+					Buffer.BlockCopy(data, readPos, data, 0, pending);
+					readPos = 0;
+					writePos = pending;
+				}
+				if (writePos + count > data.Length) {
+					int size = data.Length;
+					while (writePos + count > size) {
+						size *= 2;
+					}
+					byte[] grown = new byte[size];
+					Buffer.BlockCopy(data, readPos, grown, 0, Available);
+					writePos = Available;
+					readPos = 0;
+					data = grown;
+				}
+			}
+
+			public override bool CanRead { get { return false; } }
+			public override bool CanSeek { get { return false; } }
+			public override bool CanWrite { get { return true; } }
+			public override long Length { get { return Available; } }
+			public override long Position
+			{
+				get { return writePos; }
+				set { throw new NotSupportedException(); }
+			}
+			public override void Flush() { }
+			public override int Read(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+			public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+			public override void SetLength(long value) { throw new NotSupportedException(); }
+		}
 	}
 }
